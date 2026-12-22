@@ -15,13 +15,20 @@
 """Tests for OpenDAL utilities."""
 
 import fnmatch
+import functools
 import os
+import socket
 import tempfile
-from unittest.mock import MagicMock, Mock, patch
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import MagicMock, Mock, call, patch
 
+import opendal
 import pytest
 from opendal.exceptions import NotFound
 
+import pkg.initializers.utils.opendal as opendal_utils
 from pkg.initializers.utils.opendal import S3Storage
 
 
@@ -108,6 +115,24 @@ class TestS3Storage:
             for key in ["endpoint", "access_key_id", "secret_access_key"]:
                 if key in config:
                     assert call_kwargs[key] == config[key]
+
+    def test_init_bounds_each_attempt_with_timeout(self):
+        """The TimeoutLayer is added before the RetryLayer, so each attempt is bounded."""
+        with patch("pkg.initializers.utils.opendal.opendal") as mock_opendal:
+            mock_operator = MagicMock()
+            mock_opendal.Operator.return_value = mock_operator
+            mock_operator.layer.return_value = mock_operator
+
+            S3Storage(bucket="test-bucket", endpoint="http://minio:9000")
+
+            mock_opendal.layers.TimeoutLayer.assert_called_once_with(
+                timeout=opendal_utils.S3_TIMEOUT_SECONDS,
+                io_timeout=opendal_utils.S3_IO_TIMEOUT_SECONDS,
+            )
+            assert mock_operator.layer.call_args_list == [
+                call(mock_opendal.layers.TimeoutLayer.return_value),
+                call(mock_opendal.layers.RetryLayer.return_value),
+            ]
 
     def _create_mock_entry(self, path: str, is_dir: bool = False) -> Mock:
         """Helper to create a mock S3 entry."""
@@ -395,3 +420,120 @@ class TestS3Storage:
 
             assert "skipped by the ignore patterns" in caplog.text
             mock_operator.read.assert_not_called()
+
+
+@pytest.fixture
+def fast_timeouts(monkeypatch):
+    """Shrink the S3 timeouts and the retry backoff so the tests run in seconds."""
+    monkeypatch.setattr(opendal_utils, "S3_TIMEOUT_SECONDS", 0.5)
+    monkeypatch.setattr(opendal_utils, "S3_IO_TIMEOUT_SECONDS", 1.0)
+    monkeypatch.setattr(
+        opendal.layers,
+        "RetryLayer",
+        functools.partial(opendal.layers.RetryLayer, min_delay=0.01, max_delay=0.05),
+    )
+
+
+@pytest.fixture
+def stalled_endpoint():
+    """An endpoint that accepts TCP connections and never answers."""
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(16)
+    connections = []
+
+    def accept():
+        while True:
+            try:
+                connections.append(server.accept()[0])
+            except OSError:
+                return
+
+    threading.Thread(target=accept, daemon=True).start()
+    yield f"http://127.0.0.1:{server.getsockname()[1]}", connections
+    server.close()
+    for conn in connections:
+        conn.close()
+
+
+def test_download_from_stalled_endpoint_times_out(fast_timeouts, stalled_endpoint):
+    """A stalled S3 endpoint makes the download fail instead of hanging forever."""
+    endpoint, connections = stalled_endpoint
+    storage = S3Storage(
+        bucket="test-bucket",
+        endpoint=endpoint,
+        access_key_id="test_key_id",
+        secret_access_key="test_secret_key",
+    )
+    errors = []
+
+    def download():
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                storage.download(prefix="models/model.bin", destination_path=tmpdir)
+        except Exception as e:
+            errors.append(e)
+
+    thread = threading.Thread(target=download, daemon=True)
+    thread.start()
+    thread.join(timeout=20)
+
+    assert not thread.is_alive(), "download is still blocked on the stalled endpoint"
+    assert len(errors) == 1
+    assert "timeout" in str(errors[0])
+    # Each attempt timed out on its own connection and was retried.
+    assert len(connections) > 1
+
+
+def test_download_slow_but_progressing_object_succeeds(fast_timeouts):
+    """A download that takes longer than the IO timeout succeeds while data keeps arriving."""
+    chunk, chunks, interval = b"a" * 1024, 12, 0.25
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def send_object_headers(self):
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(chunk) * chunks))
+            self.send_header("ETag", '"etag"')
+            self.end_headers()
+
+        def do_HEAD(self):
+            requests.append("HEAD")
+            self.send_object_headers()
+
+        def do_GET(self):
+            requests.append("GET")
+            self.send_object_headers()
+            for _ in range(chunks):
+                self.wfile.write(chunk)
+                self.wfile.flush()
+                time.sleep(interval)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        storage = S3Storage(
+            bucket="test-bucket",
+            endpoint=f"http://127.0.0.1:{server.server_port}",
+            access_key_id="test_key_id",
+            secret_access_key="test_secret_key",
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            start = time.monotonic()
+            storage.download(prefix="models/model.bin", destination_path=tmpdir)
+            elapsed = time.monotonic() - start
+
+            with open(os.path.join(tmpdir, "model.bin"), "rb") as f:
+                assert f.read() == chunk * chunks
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert elapsed > opendal_utils.S3_IO_TIMEOUT_SECONDS
+    # The object was fetched by a single GET, without any timed-out attempt.
+    assert requests.count("GET") == 1

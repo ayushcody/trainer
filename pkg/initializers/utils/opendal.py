@@ -23,6 +23,14 @@ from typing import Optional
 import opendal
 from opendal.exceptions import NotFound
 
+# Timeouts (in seconds) for each S3 request attempt, so that an endpoint that stops
+# responding fails the download instead of hanging it forever. S3_TIMEOUT_SECONDS
+# bounds metadata calls such as stat. S3_IO_TIMEOUT_SECONDS bounds each IO step,
+# such as fetching a page of a listing or the next chunk of an object, so a large
+# download that keeps receiving data is never cut off.
+S3_TIMEOUT_SECONDS = 60.0
+S3_IO_TIMEOUT_SECONDS = 60.0
+
 
 class OpenDALStorage(ABC):
     @abstractmethod
@@ -72,8 +80,15 @@ class S3Storage(OpenDALStorage):
         if role_arn:
             config["role_arn"] = role_arn
 
+        # The TimeoutLayer is added before the RetryLayer, so it bounds each attempt
+        # and a timed-out attempt is retried.
+        timeout_layer = opendal.layers.TimeoutLayer(
+            timeout=S3_TIMEOUT_SECONDS, io_timeout=S3_IO_TIMEOUT_SECONDS
+        )
         retry_layer = opendal.layers.RetryLayer(max_times=3, factor=2.0, jitter=True)
-        self.op = opendal.Operator("s3", **config).layer(retry_layer)
+        self.op = (
+            opendal.Operator("s3", **config).layer(timeout_layer).layer(retry_layer)
+        )
 
         self.bucket = bucket
 

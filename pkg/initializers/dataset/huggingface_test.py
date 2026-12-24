@@ -14,6 +14,7 @@
 
 from unittest.mock import MagicMock, patch
 
+import httpx2
 import pytest
 
 import pkg.initializers.utils.utils as utils
@@ -178,7 +179,9 @@ def test_download_dataset(test_name, test_case):
 
     with patch("huggingface_hub.login") as mock_login, patch(
         "huggingface_hub.snapshot_download"
-    ) as mock_download:
+    ) as mock_download, patch(
+        "huggingface_hub.repo_info", return_value=MagicMock(sha="abc123")
+    ):
 
         if "expected_error" in test_case:
             with pytest.raises(
@@ -201,8 +204,28 @@ def test_download_dataset(test_name, test_case):
         # Verify download parameters
         mock_download.assert_called_once_with(
             repo_id=test_case["expected_repo_id"],
+            revision="abc123",
             local_dir=utils.DATASET_PATH,
             repo_type="dataset",
             ignore_patterns=test_case["config"]["ignore_patterns"],
         )
     print("Test execution completed")
+
+
+def test_download_dataset_fails_when_repo_is_unreachable(tmp_path):
+    """Files left on the volume must not be reported as the requested dataset."""
+    (tmp_path / "config.json").write_text("left over from another dataset")
+
+    huggingface_dataset_instance = HuggingFace()
+    huggingface_dataset_instance.config = MagicMock(
+        storage_uri="hf://org/dataset", ignore_patterns=None, access_token=None
+    )
+
+    with patch.object(utils, "DATASET_PATH", str(tmp_path)), patch(
+        "huggingface_hub.HfApi.repo_info", side_effect=httpx2.ConnectError("Hub down")
+    ), patch(
+        "huggingface_hub.repo_info", side_effect=httpx2.ConnectError("Hub down")
+    ), pytest.raises(
+        httpx2.ConnectError
+    ):
+        huggingface_dataset_instance.download_dataset()

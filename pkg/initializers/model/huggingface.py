@@ -18,6 +18,7 @@ from urllib.parse import urlparse
 import huggingface_hub
 
 import pkg.initializers.types.types as types
+import pkg.initializers.utils.huggingface as hf_utils
 import pkg.initializers.utils.utils as utils
 
 logging.basicConfig(
@@ -48,6 +49,7 @@ class HuggingFace(utils.ModelProvider):
         # Ref: https://github.com/kubeflow/trainer/pull/2303#discussion_r1815913663
         huggingface_hub.snapshot_download(
             repo_id=model_uri,
+            revision=hf_utils.resolve_commit(model_uri, "model"),
             local_dir=utils.MODEL_PATH,
             allow_patterns=[
                 "*.json",

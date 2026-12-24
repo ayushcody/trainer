@@ -14,6 +14,7 @@
 
 from unittest.mock import MagicMock, patch
 
+import httpx2
 import pytest
 from huggingface_hub.utils import filter_repo_objects
 
@@ -119,7 +120,9 @@ def test_download_model(test_name, test_case):
 
     with patch("huggingface_hub.login") as mock_login, patch(
         "huggingface_hub.snapshot_download"
-    ) as mock_download:
+    ) as mock_download, patch(
+        "huggingface_hub.repo_info", return_value=MagicMock(sha="abc123")
+    ):
 
         # Execute download
         huggingface_model_instance.download_model()
@@ -133,6 +136,7 @@ def test_download_model(test_name, test_case):
         # Verify download parameters
         mock_download.assert_called_once_with(
             repo_id=test_case["expected_repo_id"],
+            revision="abc123",
             local_dir=utils.MODEL_PATH,
             allow_patterns=[
                 "*.json",
@@ -161,3 +165,22 @@ def test_download_model(test_name, test_case):
             for name in test_case["expected_dropped"]:
                 assert name not in kept
     print("Test execution completed")
+
+
+def test_download_model_fails_when_repo_is_unreachable(tmp_path):
+    """Files left on the volume must not be reported as the requested model."""
+    (tmp_path / "config.json").write_text("left over from another model")
+
+    huggingface_model_instance = HuggingFace()
+    huggingface_model_instance.config = MagicMock(
+        storage_uri="hf://org/model", ignore_patterns=None, access_token=None
+    )
+
+    with patch.object(utils, "MODEL_PATH", str(tmp_path)), patch(
+        "huggingface_hub.HfApi.repo_info", side_effect=httpx2.ConnectError("Hub down")
+    ), patch(
+        "huggingface_hub.repo_info", side_effect=httpx2.ConnectError("Hub down")
+    ), pytest.raises(
+        httpx2.ConnectError
+    ):
+        huggingface_model_instance.download_model()

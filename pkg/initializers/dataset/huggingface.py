@@ -18,6 +18,7 @@ from urllib.parse import urlparse
 import huggingface_hub
 
 import pkg.initializers.types.types as types
+import pkg.initializers.utils.huggingface as hf_utils
 import pkg.initializers.utils.utils as utils
 
 logging.basicConfig(
@@ -52,6 +53,7 @@ class HuggingFace(utils.DatasetProvider):
 
         huggingface_hub.snapshot_download(
             repo_id=dataset_uri,
+            revision=hf_utils.resolve_commit(dataset_uri, "dataset"),
             repo_type="dataset",
             local_dir=utils.DATASET_PATH,
             ignore_patterns=self.config.ignore_patterns,

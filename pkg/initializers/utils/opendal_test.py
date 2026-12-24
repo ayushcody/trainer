@@ -20,7 +20,7 @@ import tempfile
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
-from opendal.exceptions import NotFound
+from opendal.exceptions import NotFound, PermissionDenied
 
 from pkg.initializers.utils.opendal import S3Storage
 
@@ -312,6 +312,26 @@ class TestS3Storage:
             with tempfile.TemporaryDirectory() as tmpdir:
                 storage.download(prefix="models/llama/", destination_path=tmpdir)
                 assert self._downloaded_files(tmpdir) == ["config.json"]
+
+    def test_download_directory_when_stat_is_denied(self):
+        """A policy scoped to "<prefix>/*" makes S3 answer 403 for the bare prefix."""
+        with patch("pkg.initializers.utils.opendal.opendal") as mock_opendal:
+            mock_operator = MagicMock()
+            mock_opendal.Operator.return_value = mock_operator
+            mock_operator.layer.return_value = mock_operator
+            self._mock_bucket(mock_operator, {"models/llama/config.json": b"config"})
+            mock_operator.stat.side_effect = PermissionDenied("HeadObject 403")
+
+            storage = S3Storage(bucket="test-bucket", region="us-east-1")
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                storage.download(prefix="models/llama", destination_path=tmpdir)
+                assert self._downloaded_files(tmpdir) == ["config.json"]
+
+            # Nothing to fall back to: report the denied access, not a missing object.
+            with tempfile.TemporaryDirectory() as tmpdir:
+                with pytest.raises(PermissionDenied, match="HeadObject 403"):
+                    storage.download(prefix="models/other", destination_path=tmpdir)
 
     def test_download_bucket_root(self):
         """An empty prefix (s3://bucket) downloads the whole bucket."""

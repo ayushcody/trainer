@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Optional
 
 import opendal
-from opendal.exceptions import NotFound
+from opendal.exceptions import NotFound, PermissionDenied
 
 
 class OpenDALStorage(ABC):
@@ -144,8 +144,16 @@ class S3Storage(OpenDALStorage):
         """
         base = prefix.rstrip("/")
 
-        if base and not prefix.endswith("/") and self._is_object(base):
-            return [base]
+        stat_denied = None
+        if base and not prefix.endswith("/"):
+            try:
+                if self._is_object(base):
+                    return [base]
+            except PermissionDenied as e:
+                # S3 answers 403 instead of 404 for a missing key when the caller is not
+                # allowed to list it, e.g. when the policy only covers "<base>/*".
+                logging.info(f"Cannot stat {base}, listing {base}/ instead")
+                stat_denied = e
 
         directory = f"{base}/" if base else "/"
         keys = [
@@ -155,6 +163,8 @@ class S3Storage(OpenDALStorage):
         ]
         if keys:
             return keys
+        if stat_denied:
+            raise stat_denied
 
         location = f"s3://{self.bucket}/{base}"
         if base and not prefix.endswith("/"):
